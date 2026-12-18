@@ -1,0 +1,1552 @@
+
+# ================================================================
+# DEEP LEARNING LAB PROGRAM
+# PART A: AG NEWS MULTI-KERNEL 1D CNN + ABLATION
+# PART B: NUMPY RNN + BPTT + MFCC SPOKEN DIGIT CLASSIFICATION
+# ================================================================
+
+import os
+import re
+import json
+import random
+import numpy as np
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+
+from torch.utils.data import Dataset, DataLoader
+from datasets import load_dataset
+from collections import Counter
+
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+
+
+# ================================================================
+# GENERAL CONFIGURATION
+# ================================================================
+
+SEED = 42
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+DEVICE = torch.device(
+    "cuda" if torch.cuda.is_available() else "cpu"
+)
+
+OUTPUT_DIR = "outputs"
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+print("=" * 65)
+print("DEEP LEARNING LAB PROGRAM")
+print("=" * 65)
+
+print("Device:", DEVICE)
+
+
+# ################################################################
+# PART A: AG NEWS TEXT CLASSIFICATION
+# ################################################################
+
+
+# ================================================================
+# 1. CONFIGURATION
+# ================================================================
+
+MAX_VOCAB = 20000
+MAX_LENGTH = 100
+
+BATCH_SIZE = 64
+EPOCHS = 3
+
+EMBED_DIM = 100
+
+PAD_TOKEN = "<PAD>"
+UNK_TOKEN = "<UNK>"
+
+
+# ================================================================
+# 2. TEXT PREPROCESSING
+# ================================================================
+
+def tokenize(text):
+
+    text = text.lower()
+
+    tokens = re.findall(
+        r"[a-z0-9]+|[^\w\s]",
+        text
+    )
+
+    return tokens
+
+
+# ================================================================
+# 3. LOAD AG NEWS DATASET
+# ================================================================
+
+print("\nLoading AG News dataset...")
+
+dataset = load_dataset("fancyzhx/ag_news")
+
+train_texts = dataset["train"]["text"]
+train_labels = dataset["train"]["label"]
+
+test_texts = dataset["test"]["text"]
+test_labels = dataset["test"]["label"]
+
+print("Training samples:", len(train_texts))
+print("Testing samples:", len(test_texts))
+
+
+# ================================================================
+# 4. BUILD VOCABULARY
+# ================================================================
+
+counter = Counter()
+
+for text in train_texts:
+
+    counter.update(tokenize(text))
+
+vocab = {
+    PAD_TOKEN: 0,
+    UNK_TOKEN: 1
+}
+
+for word, count in counter.most_common(MAX_VOCAB - 2):
+
+    vocab[word] = len(vocab)
+
+print("Vocabulary size:", len(vocab))
+
+
+# ================================================================
+# 5. TEXT ENCODING
+# ================================================================
+
+def encode_text(text):
+
+    tokens = tokenize(text)
+
+    ids = [
+        vocab.get(word, vocab[UNK_TOKEN])
+        for word in tokens
+    ]
+
+    ids = ids[:MAX_LENGTH]
+
+    if len(ids) < MAX_LENGTH:
+
+        ids += [vocab[PAD_TOKEN]] * (
+            MAX_LENGTH - len(ids)
+        )
+
+    return ids
+
+
+X_train = np.array(
+    [encode_text(text) for text in train_texts],
+    dtype=np.int64
+)
+
+X_test = np.array(
+    [encode_text(text) for text in test_texts],
+    dtype=np.int64
+)
+
+y_train = np.array(train_labels, dtype=np.int64)
+
+y_test = np.array(test_labels, dtype=np.int64)
+
+
+# ================================================================
+# 6. PYTORCH DATASET
+# ================================================================
+
+class NewsDataset(Dataset):
+
+    def __init__(self, x, y):
+
+        self.x = torch.tensor(
+            x,
+            dtype=torch.long
+        )
+
+        self.y = torch.tensor(
+            y,
+            dtype=torch.long
+        )
+
+    def __len__(self):
+
+        return len(self.x)
+
+    def __getitem__(self, index):
+
+        return self.x[index], self.y[index]
+
+
+train_dataset = NewsDataset(X_train, y_train)
+
+test_dataset = NewsDataset(X_test, y_test)
+
+train_loader = DataLoader(
+    train_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=True
+)
+
+test_loader = DataLoader(
+    test_dataset,
+    batch_size=BATCH_SIZE,
+    shuffle=False
+)
+
+
+# ================================================================
+# 7. MEAN-POOLED EMBEDDING BASELINE
+# ================================================================
+
+class MeanPoolingModel(nn.Module):
+
+    def __init__(self, vocab_size, embedding_dim, classes=4):
+
+        super().__init__()
+
+        self.embedding = nn.Embedding(
+            vocab_size,
+            embedding_dim,
+            padding_idx=0
+        )
+
+        self.classifier = nn.Sequential(
+
+            nn.Linear(embedding_dim, 128),
+
+            nn.ReLU(),
+
+            nn.Dropout(0.3),
+
+            nn.Linear(128, classes)
+        )
+
+    def forward(self, x):
+
+        embeddings = self.embedding(x)
+
+        mask = (x != 0).unsqueeze(-1)
+
+        embeddings = embeddings * mask
+
+        summed = embeddings.sum(dim=1)
+
+        count = mask.sum(dim=1).clamp(min=1)
+
+        mean_embedding = summed / count
+
+        return self.classifier(mean_embedding)
+
+
+# ================================================================
+# 8. MULTI-KERNEL 1D CNN
+# ================================================================
+
+class MultiKernelCNN(nn.Module):
+
+    def __init__(
+        self,
+        vocab_size,
+        embedding_dim,
+        gated=False,
+        classes=4
+    ):
+
+        super().__init__()
+
+        self.gated = gated
+
+        self.embedding = nn.Embedding(
+            vocab_size,
+            embedding_dim,
+            padding_idx=0
+        )
+
+        kernels = [3, 4, 5]
+
+        self.convolutions = nn.ModuleList([
+
+            nn.Conv1d(
+                embedding_dim,
+                128,
+                kernel_size=k
+            )
+
+            for k in kernels
+        ])
+
+        if gated:
+
+            self.gates = nn.ModuleList([
+
+                nn.Conv1d(
+                    embedding_dim,
+                    128,
+                    kernel_size=k
+                )
+
+                for k in kernels
+            ])
+
+        self.dropout = nn.Dropout(0.3)
+
+        self.classifier = nn.Sequential(
+
+            nn.Linear(128 * 3, 128),
+
+            nn.ReLU(),
+
+            nn.Dropout(0.3),
+
+            nn.Linear(128, classes)
+        )
+
+    def forward(self, x):
+
+        embedded = self.embedding(x)
+
+        # Conv1d input: batch, channels, sequence length
+
+        embedded = embedded.transpose(1, 2)
+
+        features = []
+
+        for i, conv in enumerate(self.convolutions):
+
+            feature = torch.relu(
+                conv(embedded)
+            )
+
+            if self.gated:
+
+                gate = torch.sigmoid(
+                    self.gates[i](embedded)
+                )
+
+                feature = feature * gate
+
+            pooled = torch.max(
+                feature,
+                dim=2
+            ).values
+
+            features.append(pooled)
+
+        combined = torch.cat(
+            features,
+            dim=1
+        )
+
+        combined = self.dropout(combined)
+
+        return self.classifier(combined)
+
+
+# ================================================================
+# 9. TRAINING FUNCTION
+# ================================================================
+
+def train_text_model(model, name):
+
+    print("\nTraining:", name)
+
+    model = model.to(DEVICE)
+
+    criterion = nn.CrossEntropyLoss()
+
+    optimizer = optim.AdamW(
+        model.parameters(),
+        lr=0.001
+    )
+
+    history = {
+        "train_loss": [],
+        "test_accuracy": []
+    }
+
+    best_accuracy = 0
+
+    best_state = None
+
+    for epoch in range(EPOCHS):
+
+        model.train()
+
+        total_loss = 0
+
+        for texts, labels in train_loader:
+
+            texts = texts.to(DEVICE)
+
+            labels = labels.to(DEVICE)
+
+            optimizer.zero_grad()
+
+            outputs = model(texts)
+
+            loss = criterion(outputs, labels)
+
+            loss.backward()
+
+            optimizer.step()
+
+            total_loss += loss.item()
+
+        average_loss = total_loss / len(train_loader)
+
+        model.eval()
+
+        correct = 0
+
+        total = 0
+
+        with torch.no_grad():
+
+            for texts, labels in test_loader:
+
+                texts = texts.to(DEVICE)
+
+                labels = labels.to(DEVICE)
+
+                outputs = model(texts)
+
+                predictions = outputs.argmax(dim=1)
+
+                correct += (
+                    predictions == labels
+                ).sum().item()
+
+                total += labels.size(0)
+
+        accuracy = correct / total
+
+        history["train_loss"].append(average_loss)
+
+        history["test_accuracy"].append(accuracy)
+
+        if accuracy > best_accuracy:
+
+            best_accuracy = accuracy
+
+            best_state = {
+                key: value.detach().cpu().clone()
+                for key, value in model.state_dict().items()
+            }
+
+        print(
+            f"Epoch {epoch+1}/{EPOCHS} | "
+            f"Loss: {average_loss:.4f} | "
+            f"Accuracy: {accuracy*100:.2f}%"
+        )
+
+    if best_state is not None:
+
+        model.load_state_dict(best_state)
+
+    filename = name.lower().replace(" ", "_")
+
+    torch.save(
+        model.state_dict(),
+        os.path.join(OUTPUT_DIR, filename + ".pth")
+    )
+
+    print(
+        name,
+        "Best accuracy:",
+        round(best_accuracy * 100, 2),
+        "%"
+    )
+
+    return model, history, best_accuracy
+
+
+# ================================================================
+# 10. RUN BASELINE AND CNN EXPERIMENTS
+# ================================================================
+
+text_models = {
+
+    "Mean Pooling Baseline": MeanPoolingModel(
+        len(vocab),
+        EMBED_DIM
+    ),
+
+    "Multi Kernel CNN": MultiKernelCNN(
+        len(vocab),
+        EMBED_DIM,
+        gated=False
+    ),
+
+    "Gated Multi Kernel CNN": MultiKernelCNN(
+        len(vocab),
+        EMBED_DIM,
+        gated=True
+    )
+}
+
+text_results = {}
+
+text_histories = {}
+
+trained_text_models = {}
+
+for name, model in text_models.items():
+
+    trained, history, accuracy = train_text_model(
+        model,
+        name
+    )
+
+    text_results[name] = accuracy
+
+    text_histories[name] = history
+
+    trained_text_models[name] = trained
+
+
+# ================================================================
+# 11. TEXT CLASSIFICATION ABLATION STUDY
+# ================================================================
+
+print("\n========== ABLATION STUDY ==========")
+
+print("Baseline: Mean pooled embeddings")
+
+print("Model 1: Multi-kernel CNN without gating")
+
+print("Model 2: Multi-kernel CNN with gated convolution")
+
+for name, accuracy in text_results.items():
+
+    print(
+        name,
+        ":",
+        round(accuracy * 100, 2),
+        "%"
+    )
+
+ablation_data = {
+
+    name: round(acc * 100, 2)
+
+    for name, acc in text_results.items()
+}
+
+plt.figure(figsize=(10, 5))
+
+plt.bar(
+    ablation_data.keys(),
+    ablation_data.values()
+)
+
+plt.title("AG News Ablation Study")
+
+plt.ylabel("Test Accuracy (%)")
+
+plt.xticks(rotation=15)
+
+plt.grid(axis="y", alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "ag_news_ablation.png")
+)
+
+plt.show()
+
+
+# ================================================================
+# 12. TEXT MODEL LOSS COMPARISON
+# ================================================================
+
+plt.figure(figsize=(9, 5))
+
+for name, history in text_histories.items():
+
+    plt.plot(
+        history["train_loss"],
+        marker="o",
+        label=name
+    )
+
+plt.title("AG News Training Loss Comparison")
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Training Loss")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "ag_news_loss.png")
+)
+
+plt.show()
+
+
+# ================================================================
+# 13. TEXT MODEL ACCURACY COMPARISON
+# ================================================================
+
+plt.figure(figsize=(9, 5))
+
+for name, history in text_histories.items():
+
+    plt.plot(
+        history["test_accuracy"],
+        marker="o",
+        label=name
+    )
+
+plt.title("AG News Test Accuracy Comparison")
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Accuracy")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "ag_news_accuracy.png")
+)
+
+plt.show()
+
+
+# ================================================================
+# 14. TEST CUSTOM NEWS SENTENCE
+# ================================================================
+
+def predict_news(text):
+
+    encoded = encode_text(text)
+
+    input_tensor = torch.tensor(
+        [encoded],
+        dtype=torch.long
+    ).to(DEVICE)
+
+    model = trained_text_models[
+        "Gated Multi Kernel CNN"
+    ]
+
+    model.eval()
+
+    with torch.no_grad():
+
+        output = model(input_tensor)
+
+        probabilities = torch.softmax(
+            output,
+            dim=1
+        )
+
+        prediction = probabilities.argmax(dim=1).item()
+
+    labels = [
+        "World",
+        "Sports",
+        "Business",
+        "Sci/Tech"
+    ]
+
+    print("\nNews headline:", text)
+
+    print("Predicted category:", labels[prediction])
+
+    print(
+        "Confidence:",
+        round(
+            probabilities[0, prediction].item() * 100,
+            2
+        ),
+        "%"
+    )
+
+
+predict_news(
+    "The government announced new economic policies today."
+)
+
+
+# ################################################################
+# PART B: NUMPY RNN AND BPTT
+# ################################################################
+
+
+# ================================================================
+# 15. RNN CONFIGURATION
+# ================================================================
+
+INPUT_SIZE = 13
+
+HIDDEN_SIZE = 32
+
+OUTPUT_SIZE = 10
+
+RNN_LEARNING_RATE = 0.01
+
+RNN_EPOCHS = 30
+
+
+# ================================================================
+# 16. NUMPY RNN INITIALIZATION
+# ================================================================
+
+def initialize_rnn():
+
+    parameters = {
+
+        "Wxh": np.random.randn(
+            HIDDEN_SIZE,
+            INPUT_SIZE
+        ) * 0.1,
+
+        "Whh": np.random.randn(
+            HIDDEN_SIZE,
+            HIDDEN_SIZE
+        ) * 0.1,
+
+        "Why": np.random.randn(
+            OUTPUT_SIZE,
+            HIDDEN_SIZE
+        ) * 0.1,
+
+        "bh": np.zeros((HIDDEN_SIZE, 1)),
+
+        "by": np.zeros((OUTPUT_SIZE, 1))
+    }
+
+    return parameters
+
+
+# ================================================================
+# 17. SOFTMAX FUNCTION
+# ================================================================
+
+def softmax(x):
+
+    x = x - np.max(x)
+
+    exp_x = np.exp(x)
+
+    return exp_x / np.sum(exp_x)
+
+
+# ================================================================
+# 18. RNN FORWARD PASS
+# ================================================================
+
+def rnn_forward(inputs, parameters):
+
+    Wxh = parameters["Wxh"]
+
+    Whh = parameters["Whh"]
+
+    Why = parameters["Why"]
+
+    bh = parameters["bh"]
+
+    by = parameters["by"]
+
+    h = np.zeros((HIDDEN_SIZE, 1))
+
+    hidden_states = []
+
+    previous_states = []
+
+    for x in inputs:
+
+        x = x.reshape(INPUT_SIZE, 1)
+
+        previous_states.append(h.copy())
+
+        h = np.tanh(
+            Wxh @ x +
+            Whh @ h +
+            bh
+        )
+
+        hidden_states.append(h.copy())
+
+    output = Why @ h + by
+
+    probabilities = softmax(output)
+
+    cache = {
+
+        "hidden_states": hidden_states,
+
+        "previous_states": previous_states,
+
+        "inputs": inputs
+    }
+
+    return probabilities, cache
+
+
+# ================================================================
+# 19. RNN BACKPROPAGATION THROUGH TIME
+# ================================================================
+
+def rnn_backward(inputs, target, parameters, cache):
+
+    hidden_states = cache["hidden_states"]
+
+    previous_states = cache["previous_states"]
+
+    T = len(inputs)
+
+    h_last = hidden_states[-1]
+
+    probabilities = cache["probabilities"]
+
+    dy = probabilities.copy()
+
+    dy[target] -= 1
+
+    gradients = {
+
+        "Wxh": np.zeros_like(parameters["Wxh"]),
+
+        "Whh": np.zeros_like(parameters["Whh"]),
+
+        "Why": np.zeros_like(parameters["Why"]),
+
+        "bh": np.zeros_like(parameters["bh"]),
+
+        "by": np.zeros_like(parameters["by"])
+    }
+
+    gradients["Why"] = dy @ h_last.T
+
+    gradients["by"] = dy
+
+    dh = parameters["Why"].T @ dy
+
+    # Backpropagation through all time steps
+    for t in reversed(range(T)):
+
+        h = hidden_states[t]
+
+        h_prev = previous_states[t]
+
+        x = inputs[t].reshape(INPUT_SIZE, 1)
+
+        da = dh * (1 - h ** 2)
+
+        gradients["bh"] += da
+
+        gradients["Wxh"] += da @ x.T
+
+        gradients["Whh"] += da @ h_prev.T
+
+        dh = parameters["Whh"].T @ da
+
+    # Gradient clipping
+    for key in gradients:
+
+        gradients[key] = np.clip(
+            gradients[key],
+            -5,
+            5
+        )
+
+    return gradients
+
+
+# ================================================================
+# 20. RNN TRAINING
+# ================================================================
+
+def rnn_train(inputs_list, labels, parameters):
+
+    history = []
+
+    for epoch in range(RNN_EPOCHS):
+
+        total_loss = 0
+
+        for inputs, target in zip(inputs_list, labels):
+
+            probabilities, cache = rnn_forward(
+                inputs,
+                parameters
+            )
+
+            cache["probabilities"] = probabilities
+
+            loss = -np.log(
+                probabilities[target] + 1e-12
+            )
+
+            total_loss += loss
+
+            gradients = rnn_backward(
+                inputs,
+                target,
+                parameters,
+                cache
+            )
+
+            for key in parameters:
+
+                parameters[key] -= (
+                    RNN_LEARNING_RATE *
+                    gradients[key]
+                )
+
+        average_loss = total_loss / len(labels)
+
+        history.append(average_loss)
+
+        if (epoch + 1) % 5 == 0:
+
+            print(
+                f"RNN Epoch {epoch+1}/{RNN_EPOCHS} "
+                f"Loss: {average_loss:.4f}"
+            )
+
+    return parameters, history
+
+
+# ================================================================
+# 21. NUMERICAL GRADIENT VERIFICATION
+# ================================================================
+
+def calculate_loss(inputs, target, parameters):
+
+    probabilities, _ = rnn_forward(
+        inputs,
+        parameters
+    )
+
+    return -np.log(
+        probabilities[target] + 1e-12
+    )
+
+
+def numerical_gradient(
+    inputs,
+    target,
+    parameters,
+    key,
+    index,
+    epsilon=1e-5
+):
+
+    original = parameters[key][index]
+
+    parameters[key][index] = original + epsilon
+
+    loss_plus = calculate_loss(
+        inputs,
+        target,
+        parameters
+    )
+
+    parameters[key][index] = original - epsilon
+
+    loss_minus = calculate_loss(
+        inputs,
+        target,
+        parameters
+    )
+
+    parameters[key][index] = original
+
+    return (
+        loss_plus - loss_minus
+    ) / (2 * epsilon)
+
+
+def verify_gradients():
+
+    print("\n========== GRADIENT CHECK ==========")
+
+    np.random.seed(10)
+
+    parameters = initialize_rnn()
+
+    sample_inputs = np.random.randn(4, INPUT_SIZE)
+
+    target = 2
+
+    probabilities, cache = rnn_forward(
+        sample_inputs,
+        parameters
+    )
+
+    cache["probabilities"] = probabilities
+
+    analytical = rnn_backward(
+        sample_inputs,
+        target,
+        parameters,
+        cache
+    )
+
+    for key in ["Wxh", "Whh", "Why", "bh", "by"]:
+
+        index = tuple(
+            0 for _ in range(parameters[key].ndim)
+        )
+
+        numeric = numerical_gradient(
+            sample_inputs,
+            target,
+            parameters,
+            key,
+            index
+        )
+
+        analytic = analytical[key][index]
+
+        relative_error = abs(
+            numeric - analytic
+        ) / (
+            abs(numeric) +
+            abs(analytic) +
+            1e-8
+        )
+
+        print(
+            key,
+            "| Numerical:",
+            round(float(numeric), 7),
+            "| Analytical:",
+            round(float(analytic), 7),
+            "| Relative Error:",
+            f"{relative_error:.8f}"
+        )
+
+
+verify_gradients()
+
+
+# ================================================================
+# 22. VISUALIZE HIDDEN STATE EVOLUTION
+# ================================================================
+
+np.random.seed(SEED)
+
+rnn_parameters = initialize_rnn()
+
+sample_sequence = np.random.randn(
+    30,
+    INPUT_SIZE
+)
+
+_, cache = rnn_forward(
+    sample_sequence,
+    rnn_parameters
+)
+
+hidden_states = np.array([
+    state.flatten()
+    for state in cache["hidden_states"]
+])
+
+plt.figure(figsize=(12, 5))
+
+plt.imshow(
+    hidden_states.T,
+    aspect="auto",
+    cmap="viridis"
+)
+
+plt.colorbar(label="Activation")
+
+plt.xlabel("Time Step")
+
+plt.ylabel("Hidden Neuron")
+
+plt.title("RNN Hidden State Evolution")
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "rnn_hidden_states.png")
+)
+
+plt.show()
+
+
+# ================================================================
+# 23. SYNTHETIC SEQUENCE DEMONSTRATION
+# ================================================================
+
+# This is only a sanity-check dataset.
+# It is NOT real spoken-digit MFCC data.
+
+def generate_demo_sequences(samples=300):
+
+    sequences = []
+
+    labels = []
+
+    for i in range(samples):
+
+        digit = i % 10
+
+        sequence_length = 30
+
+        sequence = np.random.randn(
+            sequence_length,
+            INPUT_SIZE
+        ) * 0.1
+
+        sequence[:, digit % INPUT_SIZE] += (
+            digit + 1
+        ) * 0.1
+
+        sequences.append(sequence)
+
+        labels.append(digit)
+
+    return sequences, np.array(labels)
+
+
+demo_sequences, demo_labels = generate_demo_sequences()
+
+demo_parameters = initialize_rnn()
+
+demo_parameters, demo_history = rnn_train(
+    demo_sequences,
+    demo_labels,
+    demo_parameters
+)
+
+plt.figure(figsize=(8, 4))
+
+plt.plot(demo_history)
+
+plt.title("RNN Demo Training Loss")
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Loss")
+
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "rnn_demo_loss.png")
+)
+
+plt.show()
+
+
+# ################################################################
+# PART C: REAL MFCC SPOKEN DIGIT CLASSIFICATION
+# ################################################################
+
+
+# ================================================================
+# 24. LOAD PREPARED MFCC DATA
+# ================================================================
+
+# Expected file:
+# data/mfcc_digits.npz
+#
+# Option A: X_train, y_train, X_test, y_test
+#
+# Option B: X, y
+#
+# X shape: (samples, time_steps, 13)
+# y: digit labels 0 to 9
+
+MFCC_FILE = os.path.join(
+    "data",
+    "mfcc_digits.npz"
+)
+
+
+# ================================================================
+# 25. PAD MFCC SEQUENCES
+# ================================================================
+
+def prepare_sequences(X):
+
+    sequences = []
+
+    for sequence in X:
+
+        sequence = np.asarray(
+            sequence,
+            dtype=np.float64
+        )
+
+        if sequence.ndim != 2:
+            raise ValueError(
+                "Each MFCC sample must have shape (time, features)."
+            )
+
+        if sequence.shape[1] != INPUT_SIZE:
+            raise ValueError(
+                f"Expected {INPUT_SIZE} MFCC features per frame, "
+                f"but found {sequence.shape[1]}."
+            )
+
+        if sequence.shape[0] == 0:
+            raise ValueError("Empty MFCC sequence found.")
+
+        # Keep the first 100 frames, or zero-pad shorter sequences.
+        sequence = sequence[:100]
+
+        if len(sequence) < 100:
+
+            padding = np.zeros(
+                (100 - len(sequence), INPUT_SIZE)
+            )
+
+            sequence = np.concatenate(
+                [sequence, padding],
+                axis=0
+            )
+
+        sequences.append(sequence)
+
+    return sequences
+
+
+# ================================================================
+# 26. LOAD AND SPLIT MFCC DATA
+# ================================================================
+
+def load_mfcc_data():
+
+    if not os.path.exists(MFCC_FILE):
+
+        print("\nMFCC dataset not found.")
+
+        print("Expected location:", MFCC_FILE)
+
+        print("Real spoken-digit classification was skipped.")
+
+        print("Place your prepared MFCC data in the expected NPZ format.")
+
+        return None
+
+    data = np.load(
+        MFCC_FILE,
+        allow_pickle=True
+    )
+
+    if all(
+        key in data
+        for key in [
+            "X_train",
+            "y_train",
+            "X_test",
+            "y_test"
+        ]
+    ):
+
+        X_train_mfcc = data["X_train"]
+
+        y_train_mfcc = data["y_train"]
+
+        X_test_mfcc = data["X_test"]
+
+        y_test_mfcc = data["y_test"]
+
+        train_sequences = prepare_sequences(X_train_mfcc)
+
+        test_sequences = prepare_sequences(X_test_mfcc)
+
+        raw_labels = np.concatenate(
+            [y_train_mfcc, y_test_mfcc]
+        )
+
+        encoder = LabelEncoder()
+
+        encoder.fit(raw_labels)
+
+        train_labels = encoder.transform(y_train_mfcc)
+
+        test_labels = encoder.transform(y_test_mfcc)
+
+    elif "X" in data and "y" in data:
+
+        X = data["X"]
+
+        y = data["y"]
+
+        sequences = prepare_sequences(X)
+
+        encoder = LabelEncoder()
+
+        labels = encoder.fit_transform(y)
+
+        (
+            train_sequences,
+            test_sequences,
+            train_labels,
+            test_labels
+        ) = train_test_split(
+            sequences,
+            labels,
+            test_size=0.2,
+            random_state=SEED,
+            stratify=labels
+        )
+
+    else:
+
+        raise ValueError(
+            "NPZ must contain X,y or X_train,y_train,X_test,y_test."
+        )
+
+    if len(encoder.classes_) != 10:
+        raise ValueError(
+            "Expected all 10 digit classes in the MFCC dataset."
+        )
+
+    return (
+        train_sequences,
+        test_sequences,
+        np.asarray(train_labels, dtype=int),
+        np.asarray(test_labels, dtype=int),
+        encoder
+    )
+
+
+# ================================================================
+# 27. NORMALIZE MFCC DATA
+# ================================================================
+
+def normalize_mfcc(train_sequences, test_sequences):
+
+    train_frames = np.concatenate(
+        train_sequences,
+        axis=0
+    )
+
+    mean = train_frames.mean(axis=0)
+
+    std = train_frames.std(axis=0) + 1e-6
+
+    train_normalized = [
+        (x - mean) / std
+        for x in train_sequences
+    ]
+
+    test_normalized = [
+        (x - mean) / std
+        for x in test_sequences
+    ]
+
+    return train_normalized, test_normalized
+
+
+# ================================================================
+# 28. CLASSIFY REAL SPOKEN DIGITS
+# ================================================================
+
+def run_mfcc_classification():
+
+    loaded = load_mfcc_data()
+
+    if loaded is None:
+        return
+
+    (
+        train_sequences,
+        test_sequences,
+        train_labels,
+        test_labels,
+        encoder
+    ) = loaded
+
+    print("\nMFCC training samples:", len(train_sequences))
+
+    print("MFCC testing samples:", len(test_sequences))
+
+    train_sequences, test_sequences = normalize_mfcc(
+        train_sequences,
+        test_sequences
+    )
+
+    parameters = initialize_rnn()
+
+    parameters, history = rnn_train(
+        train_sequences,
+        train_labels,
+        parameters
+    )
+
+    correct = 0
+
+    predictions = []
+
+    for sequence in test_sequences:
+
+        probabilities, _ = rnn_forward(
+            sequence,
+            parameters
+        )
+
+        prediction = int(np.argmax(probabilities))
+
+        predictions.append(prediction)
+
+    predictions = np.array(predictions)
+
+    accuracy = np.mean(
+        predictions == test_labels
+    )
+
+    print("\n========== REAL MFCC RESULTS ==========")
+
+    print(
+        "Test Accuracy:",
+        round(accuracy * 100, 2),
+        "%"
+    )
+
+    print("\nClassification Report:")
+
+    from sklearn.metrics import classification_report
+
+    print(
+        classification_report(
+            test_labels,
+            predictions,
+            labels=np.arange(10),
+            target_names=[
+                str(label)
+                for label in encoder.classes_
+            ],
+            zero_division=0
+        )
+    )
+
+    plt.figure(figsize=(8, 4))
+
+    plt.plot(history)
+
+    plt.title("MFCC RNN Training Loss")
+
+    plt.xlabel("Epoch")
+
+    plt.ylabel("Loss")
+
+    plt.grid(alpha=0.3)
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, "mfcc_rnn_loss.png")
+    )
+
+    plt.show()
+
+    np.save(
+        os.path.join(OUTPUT_DIR, "mfcc_rnn_predictions.npy"),
+        predictions
+    )
+
+    np.savez(
+        os.path.join(OUTPUT_DIR, "mfcc_rnn_parameters.npz"),
+        **parameters
+    )
+
+
+run_mfcc_classification()
+
+
+# ================================================================
+# 29. SAVE FINAL AG NEWS RESULTS
+# ================================================================
+
+final_results = {
+
+    "AG_News": {
+
+        name: round(
+            accuracy * 100,
+            2
+        )
+
+        for name, accuracy in text_results.items()
+    }
+}
+
+with open(
+    os.path.join(OUTPUT_DIR, "final_results.json"),
+    "w"
+) as file:
+
+    json.dump(
+        final_results,
+        file,
+        indent=4
+    )
+
+
+# ================================================================
+# 30. FINAL COMPLETION
+# ================================================================
+
+print("\n" + "=" * 65)
+
+print("ALL AVAILABLE LAB EXPERIMENTS COMPLETED!")
+
+print("=" * 65)
+
+print("\nAG News Results:")
+
+for name, accuracy in text_results.items():
+
+    print(
+        name,
+        ":",
+        round(accuracy * 100, 2),
+        "%"
+    )
+
+print("\nGenerated output directory:", OUTPUT_DIR)
+
+print("\nCheck the outputs folder for:")
+
+print("1. Trained AG News models")
+
+print("2. AG News accuracy graph")
+
+print("3. AG News loss graph")
+
+print("4. Ablation comparison")
+
+print("5. RNN hidden-state visualization")
+
+print("6. RNN demo loss")
+
+print("7. MFCC classification results (if dataset supplied)")
+
+print("\nPROGRAM FINISHED!")
