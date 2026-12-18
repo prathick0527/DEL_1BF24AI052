@@ -1,0 +1,825 @@
+
+import os
+import json
+import copy
+import random
+import time
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+
+from torch.utils.data import DataLoader, Subset
+from torchvision import datasets, transforms, models
+
+
+# ============================================================
+# 1. CONFIGURATION
+# ============================================================
+
+SEED = 42
+BATCH_SIZE = 64
+EPOCHS = 3
+TRAIN_SIZE = 5000
+TEST_SIZE = 1000
+IMAGE_SIZE = 96
+
+DATA_DIR = "./data"
+OUTPUT_DIR = "./outputs"
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+
+print("Using device:", device)
+
+
+# ============================================================
+# 2. DATA AUGMENTATION AND CIFAR-10 DATASET
+# ============================================================
+
+MEAN = (0.485, 0.456, 0.406)
+STD = (0.229, 0.224, 0.225)
+
+train_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.RandomCrop(IMAGE_SIZE, padding=8),
+    transforms.RandomHorizontalFlip(),
+    transforms.ColorJitter(
+        brightness=0.15,
+        contrast=0.15,
+        saturation=0.15
+    ),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD)
+])
+
+test_transform = transforms.Compose([
+    transforms.Resize((IMAGE_SIZE, IMAGE_SIZE)),
+    transforms.ToTensor(),
+    transforms.Normalize(MEAN, STD)
+])
+
+train_dataset = datasets.CIFAR10(
+    root=DATA_DIR,
+    train=True,
+    download=True,
+    transform=train_transform
+)
+
+test_dataset = datasets.CIFAR10(
+    root=DATA_DIR,
+    train=False,
+    download=True,
+    transform=test_transform
+)
+
+rng = np.random.default_rng(SEED)
+
+train_indices = rng.permutation(len(train_dataset))[:TRAIN_SIZE]
+test_indices = rng.permutation(len(test_dataset))[:TEST_SIZE]
+
+train_subset = Subset(train_dataset, train_indices.tolist())
+test_subset = Subset(test_dataset, test_indices.tolist())
+
+train_loader = DataLoader(
+    train_subset,
+    batch_size=BATCH_SIZE,
+    shuffle=True,
+    num_workers=0,
+    pin_memory=torch.cuda.is_available()
+)
+
+test_loader = DataLoader(
+    test_subset,
+    batch_size=BATCH_SIZE,
+    shuffle=False,
+    num_workers=0,
+    pin_memory=torch.cuda.is_available()
+)
+
+class_names = [
+    "airplane", "automobile", "bird", "cat", "deer",
+    "dog", "frog", "horse", "ship", "truck"
+]
+
+print("Training images:", len(train_subset))
+print("Testing images:", len(test_subset))
+
+
+# ============================================================
+# 3. PLAIN CNN
+# ============================================================
+
+class PlainCNN(nn.Module):
+
+    def __init__(self, num_classes=10):
+        super().__init__()
+
+        self.features = nn.Sequential(
+
+            nn.Conv2d(3, 32, 3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(32, 64, 3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(64, 128, 3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),
+
+            nn.Conv2d(128, 192, 3, padding=1, bias=False),
+            nn.BatchNorm2d(192),
+            nn.ReLU(inplace=True)
+        )
+
+        self.pool = nn.AdaptiveAvgPool2d(1)
+
+        self.classifier = nn.Linear(192, num_classes)
+
+    def forward(self, x):
+
+        x = self.features(x)
+
+        x = self.pool(x)
+
+        x = torch.flatten(x, 1)
+
+        return self.classifier(x)
+
+
+# ============================================================
+# 4. RESIDUAL BLOCK
+# ============================================================
+
+class ResidualBlock(nn.Module):
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super().__init__()
+
+        self.conv1 = nn.Conv2d(
+            in_channels,
+            out_channels,
+            kernel_size=3,
+            stride=stride,
+            padding=1,
+            bias=False
+        )
+
+        self.bn1 = nn.BatchNorm2d(out_channels)
+
+        self.relu = nn.ReLU(inplace=True)
+
+        self.conv2 = nn.Conv2d(
+            out_channels,
+            out_channels,
+            kernel_size=3,
+            padding=1,
+            bias=False
+        )
+
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        if stride != 1 or in_channels != out_channels:
+
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(
+                    in_channels,
+                    out_channels,
+                    kernel_size=1,
+                    stride=stride,
+                    bias=False
+                ),
+                nn.BatchNorm2d(out_channels)
+            )
+
+        else:
+            self.shortcut = nn.Identity()
+
+    def forward(self, x):
+
+        identity = self.shortcut(x)
+
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+
+        out = self.conv2(out)
+        out = self.bn2(out)
+
+        # RESIDUAL CONNECTION
+        out = out + identity
+
+        out = self.relu(out)
+
+        return out
+
+
+# ============================================================
+# 5. RESIDUAL CNN
+# ============================================================
+
+class ResidualCNN(nn.Module):
+
+    def __init__(self, num_classes=10):
+        super().__init__()
+
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, 32, 3, padding=1, bias=False),
+            nn.BatchNorm2d(32),
+            nn.ReLU(inplace=True)
+        )
+
+        self.layer1 = ResidualBlock(32, 32)
+
+        self.layer2 = ResidualBlock(32, 64, stride=2)
+
+        self.layer3 = ResidualBlock(64, 128, stride=2)
+
+        self.layer4 = ResidualBlock(128, 192, stride=2)
+
+        self.pool = nn.AdaptiveAvgPool2d(1)
+
+        self.classifier = nn.Linear(192, num_classes)
+
+    def forward(self, x):
+
+        x = self.stem(x)
+
+        x = self.layer1(x)
+
+        x = self.layer2(x)
+
+        x = self.layer3(x)
+
+        x = self.layer4(x)
+
+        x = self.pool(x)
+
+        x = torch.flatten(x, 1)
+
+        return self.classifier(x)
+
+
+# ============================================================
+# 6. PRETRAINED MOBILENETV3-SMALL
+# ============================================================
+
+def create_mobilenet(mode):
+
+    weights = models.MobileNet_V3_Small_Weights.DEFAULT
+
+    model = models.mobilenet_v3_small(weights=weights)
+
+    in_features = model.classifier[-1].in_features
+
+    model.classifier[-1] = nn.Linear(in_features, 10)
+
+    # Freeze all feature extraction layers
+    for parameter in model.features.parameters():
+        parameter.requires_grad = False
+
+    if mode == "partial":
+
+        # Unfreeze the final feature stage
+        for parameter in model.features[-1].parameters():
+            parameter.requires_grad = True
+
+    return model
+
+
+# ============================================================
+# 7. TRAINING AND EVALUATION FUNCTION
+# ============================================================
+
+def train_one_epoch(model, loader, criterion, optimizer):
+
+    model.train()
+
+    # Keep frozen MobileNet feature layers fixed, including BN statistics
+    if isinstance(model, models.MobileNetV3):
+        for layer in model.features:
+            if not any(p.requires_grad for p in layer.parameters()):
+                layer.eval()
+
+    total_loss = 0
+    correct = 0
+    total = 0
+
+    for images, labels in loader:
+
+        images = images.to(device)
+        labels = labels.to(device)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        outputs = model(images)
+
+        loss = criterion(outputs, labels)
+
+        loss.backward()
+
+        optimizer.step()
+
+        total_loss += loss.item() * labels.size(0)
+
+        predictions = outputs.argmax(dim=1)
+
+        correct += (predictions == labels).sum().item()
+
+        total += labels.size(0)
+
+    accuracy = correct / total
+    average_loss = total_loss / total
+
+    return average_loss, accuracy
+
+
+def evaluate(model, loader, criterion):
+
+    model.eval()
+
+    total_loss = 0
+    correct = 0
+    total = 0
+
+    with torch.no_grad():
+
+        for images, labels in loader:
+
+            images = images.to(device)
+            labels = labels.to(device)
+
+            outputs = model(images)
+
+            loss = criterion(outputs, labels)
+
+            total_loss += loss.item() * labels.size(0)
+
+            predictions = outputs.argmax(dim=1)
+
+            correct += (predictions == labels).sum().item()
+
+            total += labels.size(0)
+
+    accuracy = correct / total
+    average_loss = total_loss / total
+
+    return average_loss, accuracy
+
+
+# ============================================================
+# 8. MODEL TRAINING FUNCTION
+# ============================================================
+
+def train_model(name, model, learning_rate):
+
+    print("\n================================")
+    print("Training:", name)
+    print("================================")
+
+    model = model.to(device)
+
+    criterion = nn.CrossEntropyLoss()
+
+    optimizer = optim.AdamW(
+        filter(lambda p: p.requires_grad, model.parameters()),
+        lr=learning_rate,
+        weight_decay=1e-4
+    )
+
+    history = {
+        "train_loss": [],
+        "test_loss": [],
+        "train_accuracy": [],
+        "test_accuracy": []
+    }
+
+    best_accuracy = 0
+    best_weights = copy.deepcopy(model.state_dict())
+
+    for epoch in range(EPOCHS):
+
+        start = time.time()
+
+        train_loss, train_accuracy = train_one_epoch(
+            model,
+            train_loader,
+            criterion,
+            optimizer
+        )
+
+        test_loss, test_accuracy = evaluate(
+            model,
+            test_loader,
+            criterion
+        )
+
+        history["train_loss"].append(train_loss)
+        history["test_loss"].append(test_loss)
+
+        history["train_accuracy"].append(train_accuracy)
+        history["test_accuracy"].append(test_accuracy)
+
+        if test_accuracy > best_accuracy:
+
+            best_accuracy = test_accuracy
+
+            best_weights = copy.deepcopy(model.state_dict())
+
+        print(
+            f"Epoch {epoch+1}/{EPOCHS} | "
+            f"Train Accuracy: {train_accuracy*100:.2f}% | "
+            f"Test Accuracy: {test_accuracy*100:.2f}% | "
+            f"Time: {time.time()-start:.1f}s"
+        )
+
+    model.load_state_dict(best_weights)
+
+    torch.save(
+        model.state_dict(),
+        os.path.join(OUTPUT_DIR, name + ".pth")
+    )
+
+    print("Best Test Accuracy:", best_accuracy * 100, "%")
+
+    return model, history, best_accuracy
+
+
+# ============================================================
+# 9. TRAIN ALL FOUR MODELS
+# ============================================================
+
+models_to_train = {
+
+    "Plain CNN": (
+        PlainCNN(),
+        0.001
+    ),
+
+    "Residual CNN": (
+        ResidualCNN(),
+        0.001
+    ),
+
+    "MobileNet Frozen": (
+        create_mobilenet("frozen"),
+        0.001
+    ),
+
+    "MobileNet Partial Fine-Tuning": (
+        create_mobilenet("partial"),
+        0.0002
+    )
+}
+
+histories = {}
+results = {}
+trained_models = {}
+
+for name, (model, lr) in models_to_train.items():
+
+    safe_name = name.lower().replace(" ", "_")
+
+    model, history, accuracy = train_model(
+        safe_name,
+        model,
+        lr
+    )
+
+    histories[name] = history
+
+    results[name] = accuracy
+
+    trained_models[name] = model
+
+
+# ============================================================
+# 10. ACCURACY COMPARISON
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for name, history in histories.items():
+
+    plt.plot(
+        history["test_accuracy"],
+        marker="o",
+        label=name
+    )
+
+plt.title("CNN Model Accuracy Comparison")
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Test Accuracy")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "accuracy_comparison.png")
+)
+
+plt.show()
+
+
+# ============================================================
+# 11. LOSS COMPARISON
+# ============================================================
+
+plt.figure(figsize=(10, 6))
+
+for name, history in histories.items():
+
+    plt.plot(
+        history["train_loss"],
+        marker="o",
+        label=name
+    )
+
+plt.title("Training Loss Comparison")
+
+plt.xlabel("Epoch")
+
+plt.ylabel("Training Loss")
+
+plt.legend()
+
+plt.grid(alpha=0.3)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "loss_comparison.png")
+)
+
+plt.show()
+
+
+# ============================================================
+# 12. FINAL ACCURACY COMPARISON
+# ============================================================
+
+print("\n========== FINAL RESULTS ==========")
+
+for name, accuracy in results.items():
+
+    print(f"{name}: {accuracy*100:.2f}%")
+
+plt.figure(figsize=(10, 6))
+
+plt.bar(
+    list(results.keys()),
+    [value * 100 for value in results.values()]
+)
+
+plt.title("Final Model Performance Comparison")
+
+plt.xlabel("Models")
+
+plt.ylabel("Test Accuracy (%)")
+
+plt.xticks(rotation=15)
+
+plt.tight_layout()
+
+plt.savefig(
+    os.path.join(OUTPUT_DIR, "final_comparison.png")
+)
+
+plt.show()
+
+
+# ============================================================
+# 13. FEATURE MAP VISUALIZATION
+# ============================================================
+
+def visualize_feature_maps(model, image, model_name):
+
+    captured = {}
+
+    if isinstance(model, PlainCNN):
+        target_layer = model.features[0]
+
+    else:
+        target_layer = model.stem[0]
+
+    def hook(module, inputs, output):
+        captured["features"] = output.detach().cpu()
+
+    handle = target_layer.register_forward_hook(hook)
+
+    model.eval()
+
+    with torch.no_grad():
+        model(image.unsqueeze(0).to(device))
+
+    handle.remove()
+
+    feature_maps = captured["features"][0]
+
+    fig, axes = plt.subplots(4, 4, figsize=(9, 9))
+
+    for i, ax in enumerate(axes.flat):
+
+        ax.imshow(
+            feature_maps[i].numpy(),
+            cmap="viridis"
+        )
+
+        ax.set_title(f"Filter {i+1}")
+
+        ax.axis("off")
+
+    plt.suptitle(model_name + " Feature Maps")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(
+            OUTPUT_DIR,
+            model_name.lower().replace(" ", "_") + "_feature_maps.png"
+        )
+    )
+
+    plt.show()
+
+
+# ============================================================
+# 14. GRAD-CAM VISUALIZATION
+# ============================================================
+
+def grad_cam(model, image):
+
+    model.eval()
+
+    activations = {}
+    gradients = {}
+
+    target_layer = model.features[-1]
+
+    def forward_hook(module, inputs, output):
+
+        activations["value"] = output
+
+        output.register_hook(
+            lambda grad: gradients.update({"value": grad})
+        )
+
+    handle = target_layer.register_forward_hook(forward_hook)
+
+    image_input = image.unsqueeze(0).to(device)
+
+    model.zero_grad(set_to_none=True)
+
+    output = model(image_input)
+
+    predicted_class = output.argmax(dim=1).item()
+
+    score = output[0, predicted_class]
+
+    score.backward()
+
+    handle.remove()
+
+    acts = activations["value"].detach()
+
+    grads = gradients["value"].detach()
+
+    weights = grads.mean(
+        dim=(2, 3),
+        keepdim=True
+    )
+
+    cam = torch.relu(
+        (weights * acts).sum(dim=1, keepdim=True)
+    )
+
+    cam = F.interpolate(
+        cam,
+        size=(IMAGE_SIZE, IMAGE_SIZE),
+        mode="bilinear",
+        align_corners=False
+    )
+
+    cam = cam[0, 0]
+
+    cam = cam - cam.min()
+
+    cam = cam / (cam.max() + 1e-8)
+
+    # Reverse ImageNet normalization for display
+    mean = torch.tensor(MEAN).view(3, 1, 1)
+    std = torch.tensor(STD).view(3, 1, 1)
+
+    original_image = (image.cpu() * std + mean).clamp(0, 1)
+
+    original_image = original_image.permute(1, 2, 0).numpy()
+
+    plt.figure(figsize=(10, 4))
+
+    plt.subplot(1, 2, 1)
+
+    plt.imshow(original_image)
+
+    plt.title("Original Image")
+
+    plt.axis("off")
+
+    plt.subplot(1, 2, 2)
+
+    plt.imshow(original_image)
+
+    plt.imshow(
+        cam.detach().cpu().numpy(),
+        cmap="jet",
+        alpha=0.45
+    )
+
+    plt.title(
+        "Grad-CAM: " + class_names[predicted_class]
+    )
+
+    plt.axis("off")
+
+    plt.tight_layout()
+
+    plt.savefig(
+        os.path.join(OUTPUT_DIR, "gradcam_visualization.png")
+    )
+
+    plt.show()
+
+
+# ============================================================
+# 15. RUN VISUALIZATIONS
+# ============================================================
+
+sample_image, sample_label = test_subset[0]
+
+print("\nActual class:", class_names[sample_label])
+
+visualize_feature_maps(
+    trained_models["Plain CNN"],
+    sample_image,
+    "Plain CNN"
+)
+
+visualize_feature_maps(
+    trained_models["Residual CNN"],
+    sample_image,
+    "Residual CNN"
+)
+
+grad_cam(
+    trained_models["MobileNet Partial Fine-Tuning"],
+    sample_image
+)
+
+
+# ============================================================
+# 16. SAVE FINAL RESULTS
+# ============================================================
+
+final_results = {}
+
+for name, accuracy in results.items():
+
+    final_results[name] = {
+        "test_accuracy": round(accuracy * 100, 2)
+    }
+
+with open(
+    os.path.join(OUTPUT_DIR, "metrics.json"),
+    "w"
+) as file:
+
+    json.dump(final_results, file, indent=4)
+
+
+print("\n===================================")
+print("ALL EXPERIMENTS COMPLETED!")
+print("===================================")
+
+print("Models saved in:", OUTPUT_DIR)
+
+print("Visualizations saved in:", OUTPUT_DIR)
+
+print("Metrics saved in:", OUTPUT_DIR + "/metrics.json")
